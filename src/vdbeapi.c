@@ -1305,6 +1305,21 @@ static const Mem *columnNullValue(void){
 ** If iCol is not valid, return a pointer to a Mem which has a value
 ** of NULL.
 */
+/*
+** Kernel Fast-Path for Arrow Column Direct Access (Phase 2):
+** Returns pointer to the internal result row Mem array and column count,
+** bypassing repeated columnMem lookups, mutex acquisition, and boundary checks.
+*/
+Mem *sqlite3VdbeGetResultRow(sqlite3_stmt *pStmt, int *pnCol){
+  Vdbe *pVm = (Vdbe*)pStmt;
+  if( pVm!=0 && pVm->pResultRow!=0 ){
+    if( pnCol ) *pnCol = pVm->nResColumn;
+    return pVm->pResultRow;
+  }
+  if( pnCol ) *pnCol = 0;
+  return 0;
+}
+
 static Mem *columnMem(sqlite3_stmt *pStmt, int i){
   Vdbe *pVm;
   Mem *pOut;

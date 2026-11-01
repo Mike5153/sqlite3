@@ -255,6 +255,85 @@ static void test_dml_returning_no_double_write(sqlite3 *db){
   printf("test_dml_returning_no_double_write PASSED (Verified count == 1)\n");
 }
 
+static void test_intreal_and_zeroblob(sqlite3 *db){
+  printf("Running test_intreal_and_zeroblob...\n");
+  char *zErrMsg = NULL;
+  int rc = sqlite3_exec(db,
+    "CREATE TABLE t_robust(r_val REAL, b_val BLOB);"
+    "INSERT INTO t_robust VALUES (42.0, zeroblob(16));",
+    NULL, NULL, &zErrMsg);
+  TEST_ASSERT(rc == SQLITE_OK, zErrMsg ? zErrMsg : "setup t_robust");
+
+  sqlite3_stmt *pStmt = NULL;
+  rc = sqlite3_prepare_v2(db, "SELECT r_val, b_val FROM t_robust", -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare t_robust");
+
+  struct ArrowSchema schema;
+  rc = sqlite3_arrow_schema_from_stmt(pStmt, 0, &schema);
+  TEST_ASSERT(rc == SQLITE_OK, "schema extraction failed");
+  TEST_ASSERT(schema.n_children == 2, "2 cols expected");
+  TEST_ASSERT(strcmp(schema.children[0]->format, "g") == 0, "r_val must be 'g' (float64)");
+  TEST_ASSERT(strcmp(schema.children[1]->format, "z") == 0, "b_val must be 'z' (blob)");
+  sqlite3_arrow_schema_release(&schema);
+
+  struct ArrowArray batch;
+  rc = sqlite3_step_arrow_batch(pStmt, 10, SQLITE_ARROW_STRICT_TYPES, &batch, NULL);
+  TEST_ASSERT(rc == SQLITE_ROW || rc == SQLITE_DONE, "step_arrow_batch failed under strict types");
+  TEST_ASSERT(batch.length == 1, "1 row expected");
+
+  /* Verify r_val float64 value */
+  const double *rVals = (const double*)batch.children[0]->buffers[1];
+  TEST_ASSERT(rVals[0] == 42.0, "r_val must be 42.0");
+
+  /* Verify b_val blob length and content (16 zero bytes) */
+  const int32_t *bOffsets = (const int32_t*)batch.children[1]->buffers[1];
+  const char *bData = (const char*)batch.children[1]->buffers[2];
+  int bLen = bOffsets[1] - bOffsets[0];
+  TEST_ASSERT(bLen == 16, "blob length must be 16");
+  for(int i = 0; i < 16; i++){
+    TEST_ASSERT(bData[bOffsets[0] + i] == 0, "zeroblob byte must be 0");
+  }
+
+  sqlite3_arrow_array_release(&batch);
+  sqlite3_finalize(pStmt);
+  printf("test_intreal_and_zeroblob PASSED\n");
+}
+
+static void test_utf16_encoding(void){
+  printf("Running test_utf16_encoding...\n");
+  sqlite3 *db16 = NULL;
+  int rc = sqlite3_open(":memory:", &db16);
+  TEST_ASSERT(rc == SQLITE_OK, "open db16");
+
+  char *zErrMsg = NULL;
+  rc = sqlite3_exec(db16,
+    "PRAGMA encoding = 'UTF-16le';"
+    "CREATE TABLE t_u16(msg TEXT);"
+    "INSERT INTO t_u16 VALUES ('Hello UTF-16 World!');",
+    NULL, NULL, &zErrMsg);
+  TEST_ASSERT(rc == SQLITE_OK, zErrMsg ? zErrMsg : "setup db16");
+
+  sqlite3_stmt *pStmt = NULL;
+  rc = sqlite3_prepare_v2(db16, "SELECT msg FROM t_u16", -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare db16");
+
+  struct ArrowArray batch;
+  rc = sqlite3_step_arrow_batch(pStmt, 10, 0, &batch, NULL);
+  TEST_ASSERT(rc == SQLITE_ROW || rc == SQLITE_DONE, "step_arrow_batch on UTF-16 db");
+  TEST_ASSERT(batch.length == 1, "1 row expected");
+
+  const int32_t *offsets = (const int32_t*)batch.children[0]->buffers[1];
+  const char *data = (const char*)batch.children[0]->buffers[2];
+  int len = offsets[1] - offsets[0];
+  TEST_ASSERT(len == 19, "UTF-8 string length should be 19");
+  TEST_ASSERT(strncmp(data + offsets[0], "Hello UTF-16 World!", 19) == 0, "UTF-8 conversion verified");
+
+  sqlite3_arrow_array_release(&batch);
+  sqlite3_finalize(pStmt);
+  sqlite3_close(db16);
+  printf("test_utf16_encoding PASSED\n");
+}
+
 int main(void){
   printf("Starting SQLite Arrow Export Test Suite...\n");
   sqlite3 *db = NULL;
@@ -265,8 +344,12 @@ int main(void){
   test_batch_and_stream(db);
   test_flags_behavior(db);
   test_dml_returning_no_double_write(db);
+  test_intreal_and_zeroblob(db);
 
   sqlite3_close(db);
+
+  test_utf16_encoding();
+
   printf("ALL ARROW TESTS PASSED SUCCESSFULLY!\n");
   return 0;
 }

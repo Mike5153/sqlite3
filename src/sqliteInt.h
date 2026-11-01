@@ -460,6 +460,9 @@
 #if !defined(SQLITE_ENABLE_EXPLAIN_COMMENTS) && defined(SQLITE_DEBUG)
 # define SQLITE_ENABLE_EXPLAIN_COMMENTS 1
 #endif
+#ifndef SQLITE_ENABLE_ARROW
+# define SQLITE_ENABLE_ARROW 1
+#endif
 
 /*
 ** The testcase() macro is used to aid in coverage testing.  When

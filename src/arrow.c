@@ -17,6 +17,7 @@
 */
 #if defined(SQLITE_CORE)
 # include "sqliteInt.h"
+# include "vdbeInt.h"
 #else
 # include "sqlite3.h"
 #endif
@@ -82,6 +83,41 @@ static int sqlite_type_to_arrow(int val_type){
 ** For expressions/constants (decltype == NULL), if statement hasn't stepped yet,
 ** we perform a speculative step and reset to inspect runtime column types.
 */
+#if defined(SQLITE_CORE) && defined(SQLITE_ENABLE_ARROW)
+static int mem_to_arrow_type(const Mem *pMem){
+  u16 mf = pMem->flags;
+  if( mf & MEM_Null ) return SQLITE_ARROW_TYPE_TEXT;
+  if( mf & (MEM_Real | MEM_IntReal) ) return SQLITE_ARROW_TYPE_FLOAT64;
+  if( mf & MEM_Int ) return SQLITE_ARROW_TYPE_INT64;
+  if( mf & MEM_Blob ) return SQLITE_ARROW_TYPE_BLOB;
+  return SQLITE_ARROW_TYPE_TEXT;
+}
+#endif
+
+static void probe_unresolved_column_types(sqlite3_stmt *pStmt, int nCols, int *outTypes){
+#if defined(SQLITE_CORE) && defined(SQLITE_ENABLE_ARROW)
+  int nRes = 0;
+  Mem *aMem = sqlite3VdbeGetResultRow(pStmt, &nRes);
+  for(int i = 0; i < nCols; i++){
+    if( outTypes[i] == 0 ){
+      if( aMem ){
+        outTypes[i] = mem_to_arrow_type(&aMem[i]);
+      } else {
+        int t = sqlite3_column_type(pStmt, i);
+        outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
+      }
+    }
+  }
+#else
+  for(int i = 0; i < nCols; i++){
+    if( outTypes[i] == 0 ){
+      int t = sqlite3_column_type(pStmt, i);
+      outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
+    }
+  }
+#endif
+}
+
 static int infer_all_column_types(sqlite3_stmt *pStmt, unsigned int flags, int nCols, int *outTypes){
   if( nCols <= 0 ) return SQLITE_OK;
 
@@ -121,12 +157,7 @@ static int infer_all_column_types(sqlite3_stmt *pStmt, unsigned int flags, int n
   ** If statement has not stepped yet (not busy), perform a speculative step & reset.
   */
   if( sqlite3_stmt_busy(pStmt) ){
-    for(int i = 0; i < nCols; i++){
-      if( outTypes[i] == 0 ){
-        int t = sqlite3_column_type(pStmt, i);
-        outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
-      }
-    }
+    probe_unresolved_column_types(pStmt, nCols, outTypes);
   } else if( !sqlite3_stmt_readonly(pStmt) ){
     /* DML with RETURNING: never speculatively step non-readonly statements to avoid double-write */
     for(int i = 0; i < nCols; i++){
@@ -136,12 +167,7 @@ static int infer_all_column_types(sqlite3_stmt *pStmt, unsigned int flags, int n
     /* Speculative step to inspect runtime expressions */
     int step_rc = sqlite3_step(pStmt);
     if( step_rc == SQLITE_ROW ){
-      for(int i = 0; i < nCols; i++){
-        if( outTypes[i] == 0 ){
-          int t = sqlite3_column_type(pStmt, i);
-          outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
-        }
-      }
+      probe_unresolved_column_types(pStmt, nCols, outTypes);
     } else {
       /* Empty result set: default uninferable columns to TEXT */
       for(int i = 0; i < nCols; i++){
@@ -459,6 +485,147 @@ static int write_cell(ArrowColWriter *pCol, int64_t row, sqlite3_stmt *pStmt, in
   return SQLITE_OK;
 }
 
+#if defined(SQLITE_CORE) && defined(SQLITE_ENABLE_ARROW)
+/*
+** Kernel Fast-Path (Phase 2): Write a single cell directly from VDBE Mem register.
+** Completely bypasses columnMem() boundary checking, mutex acquire/release,
+** and vdbeSafety validation overhead.
+*/
+static int write_cell_from_mem(
+  ArrowColWriter *pCol,
+  int64_t row,
+  const Mem *pMem,
+  unsigned int flags
+){
+  u16 mflags = pMem->flags;
+  if( mflags & MEM_Null ){
+    pCol->validity[row >> 3] &= (uint8_t)~(1 << (row & 7));
+    pCol->null_count++;
+    if( pCol->offsets ){
+      pCol->offsets[row + 1] = (int32_t)pCol->data_len;
+    }
+    return SQLITE_OK;
+  }
+
+  if( flags & SQLITE_ARROW_STRICT_TYPES ){
+    if( pCol->arrow_type == SQLITE_ARROW_TYPE_INT64 && !(mflags & MEM_Int) ){
+      return SQLITE_MISMATCH;
+    }
+    if( pCol->arrow_type == SQLITE_ARROW_TYPE_FLOAT64 && !(mflags & (MEM_Real | MEM_Int | MEM_IntReal)) ){
+      return SQLITE_MISMATCH;
+    }
+  }
+
+  switch( pCol->arrow_type ){
+    case SQLITE_ARROW_TYPE_INT64: {
+      int64_t v;
+      if( mflags & (MEM_Int | MEM_IntReal) ){
+        v = pMem->u.i;
+      } else if( mflags & MEM_Real ){
+        v = sqlite3RealToI64(pMem->u.r);
+      } else if( (mflags & (MEM_Str | MEM_Blob)) && pMem->z ){
+        v = sqlite3VdbeIntValue(pMem);
+      } else {
+        v = 0;
+      }
+      ((int64_t*)pCol->values)[row] = v;
+      break;
+    }
+    case SQLITE_ARROW_TYPE_FLOAT64: {
+      double v;
+      if( mflags & MEM_Real ){
+        v = pMem->u.r;
+      } else if( mflags & (MEM_Int | MEM_IntReal) ){
+        v = (double)pMem->u.i;
+      } else if( (mflags & (MEM_Str | MEM_Blob)) && pMem->z ){
+        v = sqlite3VdbeRealValue((Mem*)pMem);
+      } else {
+        v = 0.0;
+      }
+      ((double*)pCol->values)[row] = v;
+      break;
+    }
+    case SQLITE_ARROW_TYPE_BOOL: {
+      int v;
+      if( mflags & (MEM_Int | MEM_IntReal) ){
+        v = (pMem->u.i != 0);
+      } else if( mflags & MEM_Real ){
+        v = (pMem->u.r != 0.0);
+      } else {
+        v = (sqlite3VdbeIntValue(pMem) != 0);
+      }
+      uint8_t *bitmap = (uint8_t*)pCol->values;
+      if( v ){
+        bitmap[row >> 3] |= (uint8_t)(1 << (row & 7));
+      } else {
+        bitmap[row >> 3] &= (uint8_t)~(1 << (row & 7));
+      }
+      break;
+    }
+    case SQLITE_ARROW_TYPE_TEXT: {
+      const unsigned char *text;
+      int bytes;
+      if( (mflags & MEM_Str) && pMem->enc == SQLITE_UTF8 && pMem->z ){
+        text = (const unsigned char*)pMem->z;
+        bytes = pMem->n;
+      } else {
+        text = sqlite3_value_text((sqlite3_value*)pMem);
+        bytes = sqlite3_value_bytes((sqlite3_value*)pMem);
+      }
+      if( !text ){ bytes = 0; }
+
+      if( pCol->data_len + bytes > 0x7FFFFFFF ){
+        return SQLITE_TOOBIG;
+      }
+      if( pCol->data_len + bytes > pCol->data_cap ){
+        int64_t new_cap = (pCol->data_cap * 3) / 2 + bytes + 1024;
+        char *new_buf = (char*)sqlite3_realloc64(pCol->data, (sqlite3_uint64)new_cap);
+        if( !new_buf ) return SQLITE_NOMEM;
+        pCol->data = new_buf;
+        pCol->data_cap = new_cap;
+      }
+      if( bytes > 0 ){
+        memcpy(pCol->data + pCol->data_len, text, (size_t)bytes);
+      }
+      pCol->data_len += bytes;
+      pCol->offsets[row + 1] = (int32_t)pCol->data_len;
+      break;
+    }
+    case SQLITE_ARROW_TYPE_BLOB: {
+      const void *blob;
+      int bytes;
+      if( (mflags & MEM_Blob) && !(mflags & MEM_Zero) && pMem->z ){
+        blob = (const void*)pMem->z;
+        bytes = pMem->n;
+      } else {
+        blob = sqlite3_value_blob((sqlite3_value*)pMem);
+        bytes = sqlite3_value_bytes((sqlite3_value*)pMem);
+      }
+      if( !blob ){ bytes = 0; }
+
+      if( pCol->data_len + bytes > 0x7FFFFFFF ){
+        return SQLITE_TOOBIG;
+      }
+      if( pCol->data_len + bytes > pCol->data_cap ){
+        int64_t new_cap = (pCol->data_cap * 3) / 2 + bytes + 1024;
+        char *new_buf = (char*)sqlite3_realloc64(pCol->data, (sqlite3_uint64)new_cap);
+        if( !new_buf ) return SQLITE_NOMEM;
+        pCol->data = new_buf;
+        pCol->data_cap = new_cap;
+      }
+      if( bytes > 0 ){
+        memcpy(pCol->data + pCol->data_len, blob, (size_t)bytes);
+      }
+      pCol->data_len += bytes;
+      pCol->offsets[row + 1] = (int32_t)pCol->data_len;
+      break;
+    }
+  }
+  return SQLITE_OK;
+}
+#endif
+
+
 /*
 ** =========================================================================
 ** ArrowArray Lifecycle & Release Callbacks
@@ -562,6 +729,42 @@ static int arrow_extract_batch_internal(
   int64_t rows_read = 0;
   int step_rc = SQLITE_DONE;
 
+#if defined(SQLITE_CORE) && defined(SQLITE_ENABLE_ARROW)
+  Vdbe *pVm = (Vdbe*)pStmt;
+  sqlite3 *db = pVm ? pVm->db : NULL;
+  if( db ) sqlite3_mutex_enter(db->mutex);
+
+  while( rows_read < batch_size ){
+    step_rc = sqlite3_step(pStmt);
+    if( step_rc == SQLITE_ROW ){
+      int nResCol = 0;
+      Mem *aMem = sqlite3VdbeGetResultRow(pStmt, &nResCol);
+      if( aMem ){
+        for(int i = 0; i < nCols; i++){
+          int rc = write_cell_from_mem(&writers[i], rows_read, &aMem[i], flags);
+          if( rc != SQLITE_OK ){
+            if( db ) sqlite3_mutex_leave(db->mutex);
+            cleanup_batch_writers(writers, nCols, 0);
+            return rc;
+          }
+        }
+      } else {
+        for(int i = 0; i < nCols; i++){
+          int rc = write_cell(&writers[i], rows_read, pStmt, i, flags);
+          if( rc != SQLITE_OK ){
+            if( db ) sqlite3_mutex_leave(db->mutex);
+            cleanup_batch_writers(writers, nCols, 0);
+            return rc;
+          }
+        }
+      }
+      rows_read++;
+    } else {
+      break;
+    }
+  }
+  if( db ) sqlite3_mutex_leave(db->mutex);
+#else
   while( rows_read < batch_size ){
     step_rc = sqlite3_step(pStmt);
     if( step_rc == SQLITE_ROW ){
@@ -577,6 +780,7 @@ static int arrow_extract_batch_internal(
       break;
     }
   }
+#endif
 
   if( step_rc != SQLITE_ROW && step_rc != SQLITE_DONE ){
     cleanup_batch_writers(writers, nCols, 0);

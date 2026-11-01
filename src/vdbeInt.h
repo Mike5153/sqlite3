@@ -748,4 +748,7 @@ int sqlite3VdbeCheckFkDeferred(Vdbe*);
   #define ExpandBlob(P) SQLITE_OK
 #endif
 
+/* Kernel fast-path for Arrow column direct access (Phase 2) */
+Mem *sqlite3VdbeGetResultRow(sqlite3_stmt *pStmt, int *pnCol);
+
 #endif /* !defined(SQLITE_VDBEINT_H) */

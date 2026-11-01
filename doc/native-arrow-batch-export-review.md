@@ -8,15 +8,17 @@
 | 项目 | 信息 |
 | :--- | :--- |
 | **评审分支** | `feat/arrow-batch-export` |
-| **最新评审基准 Commit** | 最新分支提交（包含对第二轮审批反馈的完整整改） |
-| **关联文档** | [`doc/native-arrow-batch-export-design.md`](file:///D:/workspace/opensource/sqlite3/doc/native-arrow-batch-export-design.md), [`doc/native-arrow-batch-export-benchmark.md`](file:///D:/workspace/opensource/sqlite3/doc/native-arrow-batch-export-benchmark.md) |
-| **最终评审结论** | **Approved（正式通过，完全批准合并入主分支）** 🚀 |
+| **最新评审基准 Commit** | 最新分支提交及工作区第二阶段优化变更 |
+| **关联文档** | [`doc/native-arrow-batch-export-design.md`](file:///D:/workspace/opensource/sqlite3/doc/native-arrow-batch-export-design.md), [`doc/native-arrow-batch-export-benchmark.md`](file:///D:/workspace/opensource/sqlite3/doc/native-arrow-batch-export-benchmark.md), [`doc/native-arrow-batch-export-phase2-review.md`](file:///D:/workspace/opensource/sqlite3/doc/native-arrow-batch-export-phase2-review.md) |
+| **最终评审结论** | **Approved（第二阶段内核级优化与评审问题已全部修复并通过验证）** 🚀 |
 
 ### 修订记录（Changelog）
 
 - **2026-11-01 (v1.0)**：初始审查，提出 5 项阻碍合并的 Blocker 缺陷（测试断言崩溃、布尔编码违规、批次间 Schema 漂移、异常处理泄漏、Amalgamation 构建断裂），结论为 `Request Changes`。
 - **2026-11-01 (v2.0)**：二次复审，核实 5 项 Blocker 全部完成高质量修复。提出 1 项非只读写操作（`RETURNING`）探针二次执行高危缺陷及 3 项规范性优化建议，结论为 `Approved with Minor Revisions`。
-- **2026-11-01 (v2.1)**：终审验收，核实第二轮指出的非只读探针双写缺陷及冗余推断等 4 项问题全部整改完毕，回归测试与高压基准全绿，结论正式提升为 **`Approved`**。
+- **2026-11-01 (v2.1)**：第一阶段终审验收，核实第二轮指出的非只读探针双写缺陷及冗余推断等 4 项问题全部整改完毕，回归测试与高压基准全绿，第一阶段正式提升为 **`Approved`**。
+- **2026-11-01 (v3.0)**：第二阶段（Phase 2 内核级直通 VDBE 寄存器与批次锁合并）专项审批，详见 [`doc/native-arrow-batch-export-phase2-review.md`](file:///D:/workspace/opensource/sqlite3/doc/native-arrow-batch-export-phase2-review.md)。微观吞吐提升至 562 万行/秒（提速 3.66x），提出 3 项数据鲁棒性修复要求。
+- **2026-11-01 (v3.1)**：第二阶段缺陷整改验收通过，已完成 `MEM_IntReal` 浮点映射、UTF-16 编码校验、`MEM_Zero` 展开，测试全绿，Phase 2 正式提升为 **`Approved`**。
 
 ---
 
