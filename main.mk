@@ -648,6 +648,7 @@ SRC = \
   $(TOP)/src/status.c \
   $(TOP)/src/shell.c.in \
   $(TOP)/src/sqlite.h.in \
+  $(TOP)/src/sqlite_arrow.h \
   $(TOP)/src/sqlite3ext.h \
   $(TOP)/src/sqliteInt.h \
   $(TOP)/src/sqliteLimit.h \
@@ -901,6 +902,7 @@ HDR = \
    pragma.h \
    sqlite3.h  \
    $(TOP)/src/sqlite3ext.h \
+   $(TOP)/src/sqlite_arrow.h \
    $(TOP)/src/sqliteInt.h  \
    $(TOP)/src/sqliteLimit.h \
    $(TOP)/src/vdbe.h \

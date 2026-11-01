@@ -26,6 +26,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <limits.h>
 
 /* Internal type enumeration */
 enum SQLiteArrowType {
@@ -63,29 +64,8 @@ static char *arrow_strdup(const char *src){
   return dst;
 }
 
-/* Infer Arrow type from column declaration or current data */
-static int infer_column_type(sqlite3_stmt *pStmt, int iCol){
-  const char *decl = sqlite3_column_decltype(pStmt, iCol);
-  if( decl ){
-    if( contains_ci(decl, "INT") || contains_ci(decl, "ROWID") ){
-      return SQLITE_ARROW_TYPE_INT64;
-    }
-    if( contains_ci(decl, "REAL") || contains_ci(decl, "FLOAT") || contains_ci(decl, "DOUB") ){
-      return SQLITE_ARROW_TYPE_FLOAT64;
-    }
-    if( contains_ci(decl, "CHAR") || contains_ci(decl, "CLOB") || contains_ci(decl, "TEXT") || contains_ci(decl, "STRING") ){
-      return SQLITE_ARROW_TYPE_TEXT;
-    }
-    if( contains_ci(decl, "BLOB") ){
-      return SQLITE_ARROW_TYPE_BLOB;
-    }
-    if( contains_ci(decl, "BOOL") ){
-      return SQLITE_ARROW_TYPE_BOOL;
-    }
-  }
-
-  /* Fallback: inspect actual value type of first available row */
-  int val_type = sqlite3_column_type(pStmt, iCol);
+/* Map SQLite internal type to Arrow type */
+static int sqlite_type_to_arrow(int val_type){
   switch( val_type ){
     case SQLITE_INTEGER: return SQLITE_ARROW_TYPE_INT64;
     case SQLITE_FLOAT:   return SQLITE_ARROW_TYPE_FLOAT64;
@@ -93,6 +73,81 @@ static int infer_column_type(sqlite3_stmt *pStmt, int iCol){
     case SQLITE_TEXT:
     default:             return SQLITE_ARROW_TYPE_TEXT;
   }
+}
+
+/*
+** Infer column type from column declaration or speculative step.
+**
+** For physical table columns, sqlite3_column_decltype returns the declared type.
+** For expressions/constants (decltype == NULL), if statement hasn't stepped yet,
+** we perform a speculative step and reset to inspect runtime column types.
+*/
+static int infer_all_column_types(sqlite3_stmt *pStmt, unsigned int flags, int nCols, int *outTypes){
+  if( nCols <= 0 ) return SQLITE_OK;
+
+  int needs_probe = 0;
+  for(int i = 0; i < nCols; i++){
+    if( flags & SQLITE_ARROW_STRING_FALLBACK ){
+      outTypes[i] = SQLITE_ARROW_TYPE_TEXT;
+      continue;
+    }
+
+    const char *decl = sqlite3_column_decltype(pStmt, i);
+    if( decl ){
+      if( contains_ci(decl, "BOOL") ){
+        outTypes[i] = SQLITE_ARROW_TYPE_BOOL;
+      } else if( contains_ci(decl, "INT") || contains_ci(decl, "ROWID") ){
+        outTypes[i] = SQLITE_ARROW_TYPE_INT64;
+      } else if( contains_ci(decl, "REAL") || contains_ci(decl, "FLOAT") || contains_ci(decl, "DOUB") ){
+        outTypes[i] = SQLITE_ARROW_TYPE_FLOAT64;
+      } else if( contains_ci(decl, "CHAR") || contains_ci(decl, "CLOB") || contains_ci(decl, "TEXT") || contains_ci(decl, "STRING") ){
+        outTypes[i] = SQLITE_ARROW_TYPE_TEXT;
+      } else if( contains_ci(decl, "BLOB") ){
+        outTypes[i] = SQLITE_ARROW_TYPE_BLOB;
+      } else {
+        outTypes[i] = SQLITE_ARROW_TYPE_TEXT;
+      }
+    } else {
+      /* Decltype is NULL: constant, expression, or view without types */
+      outTypes[i] = 0; /* marker for probe */
+      needs_probe = 1;
+    }
+  }
+
+  if( !needs_probe ) return SQLITE_OK;
+
+  /*
+  ** If statement is already in step (busy), we can directly inspect column types.
+  ** If statement has not stepped yet (not busy), perform a speculative step & reset.
+  */
+  if( sqlite3_stmt_busy(pStmt) ){
+    for(int i = 0; i < nCols; i++){
+      if( outTypes[i] == 0 ){
+        int t = sqlite3_column_type(pStmt, i);
+        outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
+      }
+    }
+  } else {
+    /* Speculative step to inspect runtime expressions */
+    int step_rc = sqlite3_step(pStmt);
+    if( step_rc == SQLITE_ROW ){
+      for(int i = 0; i < nCols; i++){
+        if( outTypes[i] == 0 ){
+          int t = sqlite3_column_type(pStmt, i);
+          outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
+        }
+      }
+    } else {
+      /* Empty result set: default uninferable columns to TEXT */
+      for(int i = 0; i < nCols; i++){
+        if( outTypes[i] == 0 ) outTypes[i] = SQLITE_ARROW_TYPE_TEXT;
+      }
+    }
+    /* Always restore statement back to initial state */
+    sqlite3_reset(pStmt);
+  }
+
+  return SQLITE_OK;
 }
 
 static const char *get_format_for_type(int arrow_type){
@@ -158,8 +213,16 @@ SQLITE_API int sqlite3_arrow_schema_from_stmt(
   out_schema->n_children = nCols;
 
   if( nCols > 0 ){
+    int *colTypes = (int*)sqlite3_malloc64(sizeof(int) * nCols);
+    if( !colTypes ){
+      arrow_schema_root_release(out_schema);
+      return SQLITE_NOMEM;
+    }
+    infer_all_column_types(pStmt, flags, nCols, colTypes);
+
     out_schema->children = (struct ArrowSchema**)sqlite3_malloc64(sizeof(struct ArrowSchema*) * nCols);
     if( !out_schema->children ){
+      sqlite3_free(colTypes);
       arrow_schema_root_release(out_schema);
       return SQLITE_NOMEM;
     }
@@ -168,6 +231,7 @@ SQLITE_API int sqlite3_arrow_schema_from_stmt(
     for(int i = 0; i < nCols; i++){
       struct ArrowSchema *child = (struct ArrowSchema*)sqlite3_malloc64(sizeof(struct ArrowSchema));
       if( !child ){
+        sqlite3_free(colTypes);
         arrow_schema_root_release(out_schema);
         return SQLITE_NOMEM;
       }
@@ -175,9 +239,7 @@ SQLITE_API int sqlite3_arrow_schema_from_stmt(
 
       const char *colName = sqlite3_column_name(pStmt, i);
       child->name = arrow_strdup(colName ? colName : "");
-      
-      int colType = infer_column_type(pStmt, i);
-      child->format = arrow_strdup(get_format_for_type(colType));
+      child->format = arrow_strdup(get_format_for_type(colTypes[i]));
       child->flags = ARROW_FLAG_NULLABLE;
       child->n_children = 0;
       child->children = NULL;
@@ -186,6 +248,7 @@ SQLITE_API int sqlite3_arrow_schema_from_stmt(
 
       out_schema->children[i] = child;
     }
+    sqlite3_free(colTypes);
   }
 
   out_schema->release = arrow_schema_root_release;
@@ -206,10 +269,10 @@ SQLITE_API void sqlite3_arrow_schema_release(struct ArrowSchema *schema){
 
 typedef struct {
   int arrow_type;
-  uint8_t *validity;       /* Buffer 0 */
+  uint8_t *validity;       /* Buffer 0: 1 bit per row */
   int64_t null_count;
   
-  /* Buffer 1 for fixed-width (Int64 / Double / Bool) */
+  /* Buffer 1 for fixed-width (Int64 / Double / Bit-packed Bool) */
   void *values;
   
   /* Buffers for variable-width (Text / Blob) */
@@ -240,10 +303,15 @@ static int init_col_writer(ArrowColWriter *pCol, int arrow_type, int max_rows){
       pCol->values = sqlite3_malloc64((sqlite3_uint64)(max_rows * sizeof(double)));
       if( !pCol->values ) return SQLITE_NOMEM;
       break;
-    case SQLITE_ARROW_TYPE_BOOL:
-      pCol->values = sqlite3_malloc64((sqlite3_uint64)(max_rows * sizeof(uint8_t)));
+    case SQLITE_ARROW_TYPE_BOOL: {
+      /* Arrow specification format="b": Bit-packed bitmap (1 bit per row, LSB first) */
+      size_t bool_bytes = (size_t)((max_rows + 7) / 8);
+      if( bool_bytes == 0 ) bool_bytes = 1;
+      pCol->values = sqlite3_malloc64((sqlite3_uint64)bool_bytes);
       if( !pCol->values ) return SQLITE_NOMEM;
+      memset(pCol->values, 0, bool_bytes);
       break;
+    }
     case SQLITE_ARROW_TYPE_TEXT:
     case SQLITE_ARROW_TYPE_BLOB:
       pCol->offsets = (int32_t*)sqlite3_malloc64((sqlite3_uint64)((max_rows + 1) * sizeof(int32_t)));
@@ -260,14 +328,28 @@ static int init_col_writer(ArrowColWriter *pCol, int arrow_type, int max_rows){
 }
 
 static void free_col_writer_buffers(ArrowColWriter *pCol){
-  if( pCol->validity ) sqlite3_free(pCol->validity);
-  if( pCol->values ) sqlite3_free(pCol->values);
-  if( pCol->offsets ) sqlite3_free(pCol->offsets);
-  if( pCol->data ) sqlite3_free(pCol->data);
+  if( pCol->validity ){ sqlite3_free(pCol->validity); pCol->validity = NULL; }
+  if( pCol->values ){ sqlite3_free(pCol->values); pCol->values = NULL; }
+  if( pCol->offsets ){ sqlite3_free(pCol->offsets); pCol->offsets = NULL; }
+  if( pCol->data ){ sqlite3_free(pCol->data); pCol->data = NULL; }
+}
+
+/*
+** Safe cleanup helper:
+** Frees writer buffers only for columns that have NOT yet been transferred to child arrays.
+*/
+static void cleanup_batch_writers(ArrowColWriter *writers, int nCols, int transferred_up_to){
+  if( !writers ) return;
+  for(int j = 0; j < nCols; j++){
+    if( j >= transferred_up_to ){
+      free_col_writer_buffers(&writers[j]);
+    }
+  }
+  sqlite3_free(writers);
 }
 
 /* Write a single cell into column buffer */
-static int write_cell(ArrowColWriter *pCol, int64_t row, sqlite3_stmt *pStmt, int iCol){
+static int write_cell(ArrowColWriter *pCol, int64_t row, sqlite3_stmt *pStmt, int iCol, unsigned int flags){
   int val_type = sqlite3_column_type(pStmt, iCol);
   if( val_type == SQLITE_NULL ){
     /* Mark bit as 0 */
@@ -277,6 +359,16 @@ static int write_cell(ArrowColWriter *pCol, int64_t row, sqlite3_stmt *pStmt, in
       pCol->offsets[row + 1] = (int32_t)pCol->data_len;
     }
     return SQLITE_OK;
+  }
+
+  /* Strict type enforcement if requested */
+  if( flags & SQLITE_ARROW_STRICT_TYPES ){
+    if( pCol->arrow_type == SQLITE_ARROW_TYPE_INT64 && val_type != SQLITE_INTEGER ){
+      return SQLITE_MISMATCH;
+    }
+    if( pCol->arrow_type == SQLITE_ARROW_TYPE_FLOAT64 && val_type != SQLITE_FLOAT && val_type != SQLITE_INTEGER ){
+      return SQLITE_MISMATCH;
+    }
   }
 
   /* Non-null cell */
@@ -293,13 +385,24 @@ static int write_cell(ArrowColWriter *pCol, int64_t row, sqlite3_stmt *pStmt, in
     }
     case SQLITE_ARROW_TYPE_BOOL: {
       int v = sqlite3_column_int(pStmt, iCol);
-      ((uint8_t*)pCol->values)[row] = (v != 0) ? 1 : 0;
+      uint8_t *bitmap = (uint8_t*)pCol->values;
+      if( v ){
+        bitmap[row >> 3] |= (uint8_t)(1 << (row & 7));
+      } else {
+        bitmap[row >> 3] &= (uint8_t)~(1 << (row & 7));
+      }
       break;
     }
     case SQLITE_ARROW_TYPE_TEXT: {
       const unsigned char *text = sqlite3_column_text(pStmt, iCol);
       int bytes = sqlite3_column_bytes(pStmt, iCol);
       if( !text ){ bytes = 0; }
+
+      /* Guard against 2GB offset overflow in int32 Arrow string buffer */
+      if( pCol->data_len + bytes > 0x7FFFFFFF ){
+        return SQLITE_TOOBIG;
+      }
+
       if( pCol->data_len + bytes > pCol->data_cap ){
         int64_t new_cap = (pCol->data_cap * 3) / 2 + bytes + 1024;
         char *new_buf = (char*)sqlite3_realloc64(pCol->data, (sqlite3_uint64)new_cap);
@@ -318,6 +421,12 @@ static int write_cell(ArrowColWriter *pCol, int64_t row, sqlite3_stmt *pStmt, in
       const void *blob = sqlite3_column_blob(pStmt, iCol);
       int bytes = sqlite3_column_bytes(pStmt, iCol);
       if( !blob ){ bytes = 0; }
+
+      /* Guard against 2GB offset overflow */
+      if( pCol->data_len + bytes > 0x7FFFFFFF ){
+        return SQLITE_TOOBIG;
+      }
+
       if( pCol->data_len + bytes > pCol->data_cap ){
         int64_t new_cap = (pCol->data_cap * 3) / 2 + bytes + 1024;
         char *new_buf = (char*)sqlite3_realloc64(pCol->data, (sqlite3_uint64)new_cap);
@@ -386,30 +495,40 @@ SQLITE_API void sqlite3_arrow_array_release(struct ArrowArray *array){
   }
 }
 
+/* Helper to clean up partially assembled root array on error */
+static void cleanup_partial_array(struct ArrowArray *out_array, int initialized_children){
+  if( !out_array ) return;
+  if( out_array->children ){
+    for(int j = 0; j < initialized_children; j++){
+      struct ArrowArray *child = out_array->children[j];
+      if( child ){
+        if( child->release ){
+          child->release(child);
+        }
+        sqlite3_free(child);
+      }
+    }
+    sqlite3_free(out_array->children);
+    out_array->children = NULL;
+  }
+  out_array->release = NULL;
+}
+
 /*
 ** =========================================================================
-** Batch Extraction Core: sqlite3_step_arrow_batch
+** Internal Batch Extraction with Fixed Schema Types
 ** =========================================================================
 */
 
-SQLITE_API int sqlite3_step_arrow_batch(
+static int arrow_extract_batch_internal(
   sqlite3_stmt *pStmt,
   int batch_size,
   unsigned int flags,
-  struct ArrowArray *out_array,
-  struct ArrowSchema *out_schema
+  const int *col_types,
+  struct ArrowArray *out_array
 ){
-  if( !pStmt || !out_array ) return SQLITE_MISUSE;
-  if( batch_size <= 0 ) batch_size = SQLITE_ARROW_DEFAULT_BATCH_SIZE;
-
   int nCols = sqlite3_column_count(pStmt);
   if( nCols < 0 ) return SQLITE_ERROR;
-
-  /* If caller requested schema as well, generate it */
-  if( out_schema ){
-    int rc = sqlite3_arrow_schema_from_stmt(pStmt, flags, out_schema);
-    if( rc != SQLITE_OK ) return rc;
-  }
 
   memset(out_array, 0, sizeof(struct ArrowArray));
 
@@ -418,11 +537,9 @@ SQLITE_API int sqlite3_step_arrow_batch(
   if( !writers ) return SQLITE_NOMEM;
 
   for(int i = 0; i < nCols; i++){
-    int colType = infer_column_type(pStmt, i);
-    int rc = init_col_writer(&writers[i], colType, batch_size);
+    int rc = init_col_writer(&writers[i], col_types[i], batch_size);
     if( rc != SQLITE_OK ){
-      for(int j = 0; j <= i; j++) free_col_writer_buffers(&writers[j]);
-      sqlite3_free(writers);
+      cleanup_batch_writers(writers, i, 0);
       return rc;
     }
   }
@@ -435,10 +552,9 @@ SQLITE_API int sqlite3_step_arrow_batch(
     step_rc = sqlite3_step(pStmt);
     if( step_rc == SQLITE_ROW ){
       for(int i = 0; i < nCols; i++){
-        int rc = write_cell(&writers[i], rows_read, pStmt, i);
+        int rc = write_cell(&writers[i], rows_read, pStmt, i, flags);
         if( rc != SQLITE_OK ){
-          for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-          sqlite3_free(writers);
+          cleanup_batch_writers(writers, nCols, 0);
           return rc;
         }
       }
@@ -449,15 +565,13 @@ SQLITE_API int sqlite3_step_arrow_batch(
   }
 
   if( step_rc != SQLITE_ROW && step_rc != SQLITE_DONE ){
-    for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-    sqlite3_free(writers);
+    cleanup_batch_writers(writers, nCols, 0);
     return step_rc;
   }
 
   if( rows_read == 0 ){
     /* No rows available (reached end of query) */
-    for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-    sqlite3_free(writers);
+    cleanup_batch_writers(writers, nCols, 0);
     out_array->release = NULL;
     out_array->length = 0;
     return SQLITE_DONE;
@@ -474,8 +588,7 @@ SQLITE_API int sqlite3_step_arrow_batch(
   if( nCols > 0 ){
     out_array->children = (struct ArrowArray**)sqlite3_malloc64(sizeof(struct ArrowArray*) * nCols);
     if( !out_array->children ){
-      for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-      sqlite3_free(writers);
+      cleanup_batch_writers(writers, nCols, 0);
       return SQLITE_NOMEM;
     }
     memset(out_array->children, 0, sizeof(struct ArrowArray*) * nCols);
@@ -483,9 +596,8 @@ SQLITE_API int sqlite3_step_arrow_batch(
     for(int i = 0; i < nCols; i++){
       struct ArrowArray *child = (struct ArrowArray*)sqlite3_malloc64(sizeof(struct ArrowArray));
       if( !child ){
-        arrow_array_root_release(out_array);
-        for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-        sqlite3_free(writers);
+        cleanup_partial_array(out_array, i);
+        cleanup_batch_writers(writers, nCols, i);
         return SQLITE_NOMEM;
       }
       memset(child, 0, sizeof(struct ArrowArray));
@@ -502,9 +614,8 @@ SQLITE_API int sqlite3_step_arrow_batch(
         child->buffers = (const void**)sqlite3_malloc64(sizeof(void*) * 3);
         if( !child->buffers ){
           sqlite3_free(child);
-          arrow_array_root_release(out_array);
-          for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-          sqlite3_free(writers);
+          cleanup_partial_array(out_array, i);
+          cleanup_batch_writers(writers, nCols, i);
           return SQLITE_NOMEM;
         }
         child->buffers[0] = writers[i].validity;
@@ -515,9 +626,8 @@ SQLITE_API int sqlite3_step_arrow_batch(
         child->buffers = (const void**)sqlite3_malloc64(sizeof(void*) * 2);
         if( !child->buffers ){
           sqlite3_free(child);
-          arrow_array_root_release(out_array);
-          for(int j = 0; j < nCols; j++) free_col_writer_buffers(&writers[j]);
-          sqlite3_free(writers);
+          cleanup_partial_array(out_array, i);
+          cleanup_batch_writers(writers, nCols, i);
           return SQLITE_NOMEM;
         }
         child->buffers[0] = writers[i].validity;
@@ -537,6 +647,44 @@ SQLITE_API int sqlite3_step_arrow_batch(
 
 /*
 ** =========================================================================
+** Public Batch Extraction: sqlite3_step_arrow_batch
+** =========================================================================
+*/
+
+SQLITE_API int sqlite3_step_arrow_batch(
+  sqlite3_stmt *pStmt,
+  int batch_size,
+  unsigned int flags,
+  struct ArrowArray *out_array,
+  struct ArrowSchema *out_schema
+){
+  if( !pStmt || !out_array ) return SQLITE_MISUSE;
+  if( batch_size <= 0 ) batch_size = SQLITE_ARROW_DEFAULT_BATCH_SIZE;
+
+  int nCols = sqlite3_column_count(pStmt);
+  if( nCols < 0 ) return SQLITE_ERROR;
+
+  if( out_schema ){
+    int rc = sqlite3_arrow_schema_from_stmt(pStmt, flags, out_schema);
+    if( rc != SQLITE_OK ) return rc;
+  }
+
+  int *colTypes = (int*)sqlite3_malloc64(sizeof(int) * (nCols > 0 ? nCols : 1));
+  if( !colTypes ) return SQLITE_NOMEM;
+
+  int rc = infer_all_column_types(pStmt, flags, nCols, colTypes);
+  if( rc != SQLITE_OK ){
+    sqlite3_free(colTypes);
+    return rc;
+  }
+
+  int batch_rc = arrow_extract_batch_internal(pStmt, batch_size, flags, colTypes, out_array);
+  sqlite3_free(colTypes);
+  return batch_rc;
+}
+
+/*
+** =========================================================================
 ** ArrowArrayStream Driver Implementation
 ** =========================================================================
 */
@@ -546,17 +694,51 @@ typedef struct {
   int batch_size;
   unsigned int flags;
   int is_done;
+  int n_cols;
+  int *col_types; /* Fixed stream-level column types */
   char last_error[256];
 } SQLiteArrowStreamContext;
 
 static int stream_get_schema(struct ArrowArrayStream *stream, struct ArrowSchema *out_schema){
   if( !stream || !stream->private_data || !out_schema ) return -1;
   SQLiteArrowStreamContext *ctx = (SQLiteArrowStreamContext*)stream->private_data;
-  int rc = sqlite3_arrow_schema_from_stmt(ctx->pStmt, ctx->flags, out_schema);
-  if( rc != SQLITE_OK ){
-    snprintf(ctx->last_error, sizeof(ctx->last_error), "Failed to extract schema from statement: rc=%d", rc);
-    return rc;
+  
+  memset(out_schema, 0, sizeof(struct ArrowSchema));
+  out_schema->format = arrow_strdup("+s");
+  out_schema->name = arrow_strdup("");
+  out_schema->flags = 0;
+  out_schema->n_children = ctx->n_cols;
+
+  if( ctx->n_cols > 0 ){
+    out_schema->children = (struct ArrowSchema**)sqlite3_malloc64(sizeof(struct ArrowSchema*) * ctx->n_cols);
+    if( !out_schema->children ){
+      arrow_schema_root_release(out_schema);
+      return SQLITE_NOMEM;
+    }
+    memset(out_schema->children, 0, sizeof(struct ArrowSchema*) * ctx->n_cols);
+
+    for(int i = 0; i < ctx->n_cols; i++){
+      struct ArrowSchema *child = (struct ArrowSchema*)sqlite3_malloc64(sizeof(struct ArrowSchema));
+      if( !child ){
+        arrow_schema_root_release(out_schema);
+        return SQLITE_NOMEM;
+      }
+      memset(child, 0, sizeof(struct ArrowSchema));
+
+      const char *colName = sqlite3_column_name(ctx->pStmt, i);
+      child->name = arrow_strdup(colName ? colName : "");
+      child->format = arrow_strdup(get_format_for_type(ctx->col_types[i]));
+      child->flags = ARROW_FLAG_NULLABLE;
+      child->n_children = 0;
+      child->children = NULL;
+      child->dictionary = NULL;
+      child->release = arrow_schema_child_release;
+
+      out_schema->children[i] = child;
+    }
   }
+
+  out_schema->release = arrow_schema_root_release;
   return 0;
 }
 
@@ -565,19 +747,19 @@ static int stream_get_next(struct ArrowArrayStream *stream, struct ArrowArray *o
   SQLiteArrowStreamContext *ctx = (SQLiteArrowStreamContext*)stream->private_data;
   
   if( ctx->is_done ){
-    /* Stream exhausted: release is set to NULL */
+    /* Stream exhausted */
     memset(out_array, 0, sizeof(struct ArrowArray));
     out_array->release = NULL;
     out_array->length = 0;
     return 0;
   }
 
-  int rc = sqlite3_step_arrow_batch(ctx->pStmt, ctx->batch_size, ctx->flags, out_array, NULL);
+  int rc = arrow_extract_batch_internal(
+    ctx->pStmt, ctx->batch_size, ctx->flags, ctx->col_types, out_array
+  );
+
   if( rc == SQLITE_DONE ){
     ctx->is_done = 1;
-    /* If rows were read in the last batch, out_array->release will be non-NULL and length > 0.
-    ** Next call to get_next will return release == NULL.
-    */
     return 0;
   } else if( rc == SQLITE_ROW ){
     return 0;
@@ -595,8 +777,17 @@ static const char *stream_get_last_error(struct ArrowArrayStream *stream){
 
 static void stream_release(struct ArrowArrayStream *stream){
   if( !stream || !stream->release ) return;
-  if( stream->private_data ){
-    sqlite3_free(stream->private_data);
+  SQLiteArrowStreamContext *ctx = (SQLiteArrowStreamContext*)stream->private_data;
+  if( ctx ){
+    /* If stream was released early, reset statement to clear pending locks and transactions */
+    if( !ctx->is_done && ctx->pStmt ){
+      sqlite3_reset(ctx->pStmt);
+    }
+    if( ctx->col_types ){
+      sqlite3_free(ctx->col_types);
+      ctx->col_types = NULL;
+    }
+    sqlite3_free(ctx);
     stream->private_data = NULL;
   }
   stream->release = NULL;
@@ -616,6 +807,9 @@ SQLITE_API int sqlite3_arrow_export(
 ){
   if( !pStmt || !out_stream ) return SQLITE_MISUSE;
 
+  int nCols = sqlite3_column_count(pStmt);
+  if( nCols < 0 ) return SQLITE_ERROR;
+
   SQLiteArrowStreamContext *ctx = (SQLiteArrowStreamContext*)sqlite3_malloc64(sizeof(SQLiteArrowStreamContext));
   if( !ctx ) return SQLITE_NOMEM;
 
@@ -624,6 +818,16 @@ SQLITE_API int sqlite3_arrow_export(
   ctx->batch_size = (batch_size > 0) ? batch_size : SQLITE_ARROW_DEFAULT_BATCH_SIZE;
   ctx->flags = flags;
   ctx->is_done = 0;
+  ctx->n_cols = nCols;
+
+  if( nCols > 0 ){
+    ctx->col_types = (int*)sqlite3_malloc64(sizeof(int) * nCols);
+    if( !ctx->col_types ){
+      sqlite3_free(ctx);
+      return SQLITE_NOMEM;
+    }
+    infer_all_column_types(pStmt, flags, nCols, ctx->col_types);
+  }
 
   out_stream->get_schema = stream_get_schema;
   out_stream->get_next = stream_get_next;

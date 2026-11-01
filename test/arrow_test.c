@@ -31,7 +31,7 @@ static void test_schema_inference(sqlite3 *db){
   TEST_ASSERT(strcmp(schema.format, "+s") == 0, "root schema must be +s");
   TEST_ASSERT(schema.n_children == 5, "root schema must have 5 children");
 
-  /* Column 0: id -> "l" */
+  /* Column 0: id -> "l" (inferred via speculative step) */
   TEST_ASSERT(strcmp(schema.children[0]->name, "id") == 0, "col 0 name");
   TEST_ASSERT(strcmp(schema.children[0]->format, "l") == 0, "col 0 format should be 'l'");
 
@@ -48,39 +48,44 @@ static void test_schema_inference(sqlite3 *db){
   TEST_ASSERT(strcmp(schema.children[3]->format, "z") == 0, "col 3 format should be 'z'");
 
   sqlite3_arrow_schema_release(&schema);
+
+  /* Statement must be in reset state after schema extraction */
+  TEST_ASSERT(sqlite3_stmt_busy(pStmt) == 0, "statement must not be busy after schema extraction");
+
   sqlite3_finalize(pStmt);
   printf("test_schema_inference PASSED\n");
 }
 
 static void test_batch_and_stream(sqlite3 *db){
-  printf("Running test_batch_and_stream...\n");
+  printf("Running test_batch_and_stream with bit-packed BOOLEAN...\n");
   char *zErrMsg = NULL;
   int rc = sqlite3_exec(db, 
     "CREATE TABLE test_data ("
     "  id INTEGER PRIMARY KEY,"
     "  name TEXT,"
     "  score REAL,"
+    "  is_active BOOL,"
     "  notes TEXT"
     ");", NULL, NULL, &zErrMsg);
   TEST_ASSERT(rc == SQLITE_OK, zErrMsg ? zErrMsg : "create table failed");
 
-  /* Insert 10 rows: some with NULLs */
+  /* Insert 10 rows: some with NULLs and alternating booleans */
   rc = sqlite3_exec(db,
-    "INSERT INTO test_data VALUES (1, 'Alice', 95.5, 'Top student');"
-    "INSERT INTO test_data VALUES (2, 'Bob', 80.0, NULL);"
-    "INSERT INTO test_data VALUES (3, NULL, 72.5, 'Needs improvement');"
-    "INSERT INTO test_data VALUES (4, 'David', NULL, 'Absent');"
-    "INSERT INTO test_data VALUES (5, 'Eve', 88.0, 'Good');"
-    "INSERT INTO test_data VALUES (6, 'Frank', 60.5, 'Pass');"
-    "INSERT INTO test_data VALUES (7, 'Grace', 99.0, 'Excellence');"
-    "INSERT INTO test_data VALUES (8, 'Heidi', 85.0, 'Active');"
-    "INSERT INTO test_data VALUES (9, 'Ivan', 91.5, 'Great');"
-    "INSERT INTO test_data VALUES (10, 'Judy', 79.0, 'Fair');",
+    "INSERT INTO test_data VALUES (1, 'Alice', 95.5, 1, 'Top student');"
+    "INSERT INTO test_data VALUES (2, 'Bob', 80.0, 0, NULL);"
+    "INSERT INTO test_data VALUES (3, NULL, 72.5, 1, 'Needs improvement');"
+    "INSERT INTO test_data VALUES (4, 'David', NULL, 0, 'Absent');"
+    "INSERT INTO test_data VALUES (5, 'Eve', 88.0, 1, 'Good');"
+    "INSERT INTO test_data VALUES (6, 'Frank', 60.5, 0, 'Pass');"
+    "INSERT INTO test_data VALUES (7, 'Grace', 99.0, 1, 'Excellence');"
+    "INSERT INTO test_data VALUES (8, 'Heidi', 85.0, 0, 'Active');"
+    "INSERT INTO test_data VALUES (9, 'Ivan', 91.5, 1, 'Great');"
+    "INSERT INTO test_data VALUES (10, 'Judy', 79.0, 0, 'Fair');",
     NULL, NULL, &zErrMsg);
   TEST_ASSERT(rc == SQLITE_OK, zErrMsg ? zErrMsg : "insert failed");
 
   sqlite3_stmt *pStmt = NULL;
-  rc = sqlite3_prepare_v2(db, "SELECT id, name, score, notes FROM test_data ORDER BY id", -1, &pStmt, NULL);
+  rc = sqlite3_prepare_v2(db, "SELECT id, name, score, is_active, notes FROM test_data ORDER BY id", -1, &pStmt, NULL);
   TEST_ASSERT(rc == SQLITE_OK, "prepare failed");
 
   /* Test stream with batch_size = 4 (expect batches of sizes: 4, 4, 2, then end) */
@@ -91,7 +96,8 @@ static void test_batch_and_stream(sqlite3 *db){
   struct ArrowSchema streamSchema;
   rc = stream.get_schema(&stream, &streamSchema);
   TEST_ASSERT(rc == 0, "get_schema failed");
-  TEST_ASSERT(streamSchema.n_children == 4, "4 cols expected");
+  TEST_ASSERT(streamSchema.n_children == 5, "5 cols expected");
+  TEST_ASSERT(strcmp(streamSchema.children[3]->format, "b") == 0, "col 3 must be 'b' for BOOL");
   sqlite3_arrow_schema_release(&streamSchema);
 
   int batch_count = 0;
@@ -140,6 +146,14 @@ static void test_batch_and_stream(sqlite3 *db){
       TEST_ASSERT((scoreBitmap[0] & (1 << 0)) != 0, "row 0 score valid");
       TEST_ASSERT(scoreVals[0] == 95.5, "row 0 score val");
       TEST_ASSERT((scoreBitmap[0] & (1 << 3)) == 0, "row 3 score null");
+
+      /* Check is_active column (bit-packed boolean: row 0=1, 1=0, 2=1, 3=0) */
+      struct ArrowArray *colBool = batch.children[3];
+      const uint8_t *boolDataBitmap = (const uint8_t*)colBool->buffers[1];
+      TEST_ASSERT((boolDataBitmap[0] & (1 << 0)) != 0, "row 0 bool == 1");
+      TEST_ASSERT((boolDataBitmap[0] & (1 << 1)) == 0, "row 1 bool == 0");
+      TEST_ASSERT((boolDataBitmap[0] & (1 << 2)) != 0, "row 2 bool == 1");
+      TEST_ASSERT((boolDataBitmap[0] & (1 << 3)) == 0, "row 3 bool == 0");
     } else if( batch_count == 2 ){
       TEST_ASSERT(batch.length == 4, "batch 2 length should be 4");
     } else if( batch_count == 3 ){
@@ -163,6 +177,39 @@ static void test_batch_and_stream(sqlite3 *db){
   printf("test_batch_and_stream PASSED\n");
 }
 
+static void test_flags_behavior(sqlite3 *db){
+  printf("Running test_flags_behavior...\n");
+  char *zErrMsg = NULL;
+  int rc = sqlite3_exec(db, 
+    "CREATE TABLE t_mixed(id INT, val INT);"
+    "INSERT INTO t_mixed VALUES(1, 'not_an_int');", 
+    NULL, NULL, &zErrMsg);
+  TEST_ASSERT(rc == SQLITE_OK, "setup t_mixed");
+
+  sqlite3_stmt *pStmt = NULL;
+  rc = sqlite3_prepare_v2(db, "SELECT id, val FROM t_mixed", -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare t_mixed");
+
+  /* 1. With SQLITE_ARROW_STRICT_TYPES, expect SQLITE_MISMATCH */
+  struct ArrowArray batch;
+  rc = sqlite3_step_arrow_batch(pStmt, 10, SQLITE_ARROW_STRICT_TYPES, &batch, NULL);
+  TEST_ASSERT(rc == SQLITE_MISMATCH, "must fail with MISMATCH on invalid type under strict mode");
+  sqlite3_finalize(pStmt);
+
+  /* 2. With SQLITE_ARROW_STRING_FALLBACK, expect format "u" */
+  rc = sqlite3_prepare_v2(db, "SELECT id, val FROM t_mixed", -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare t_mixed 2");
+
+  struct ArrowSchema schema;
+  rc = sqlite3_arrow_schema_from_stmt(pStmt, SQLITE_ARROW_STRING_FALLBACK, &schema);
+  TEST_ASSERT(rc == SQLITE_OK, "schema fallback");
+  TEST_ASSERT(strcmp(schema.children[1]->format, "u") == 0, "col 1 must fallback to 'u'");
+  sqlite3_arrow_schema_release(&schema);
+  sqlite3_finalize(pStmt);
+
+  printf("test_flags_behavior PASSED\n");
+}
+
 int main(void){
   printf("Starting SQLite Arrow Export Test Suite...\n");
   sqlite3 *db = NULL;
@@ -171,6 +218,7 @@ int main(void){
 
   test_schema_inference(db);
   test_batch_and_stream(db);
+  test_flags_behavior(db);
 
   sqlite3_close(db);
   printf("ALL ARROW TESTS PASSED SUCCESSFULLY!\n");

@@ -143,6 +143,7 @@ fconfigure stdout -translation binary
 
 set filelist [subst {
   $TOP/src/sqlite.h.in
+  $TOP/src/sqlite_arrow.h
   $TOP/ext/rtree/sqlite3rtree.h
   $TOP/ext/session/sqlite3session.h
   $TOP/ext/fts5/fts5.h
@@ -179,6 +180,7 @@ foreach file $filelist {
     # line when copying sqlite3rtree.h into sqlite3.h.
     #
     if {[string match {*#include*[<"]sqlite3.h[>"]*} $line]} continue
+    if {[string match {*#include*[<"]sqlite_arrow.h[>"]*} $line]} continue
 
     regsub -- --VERS--           $line $zVersion line
     regsub -- --VERSION-NUMBER-- $line $nVersion line
