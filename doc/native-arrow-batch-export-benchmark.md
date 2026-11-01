@@ -62,6 +62,10 @@ CREATE TABLE bench_orders (
 2. **传统提取后构建分析表 (`fetchall -> DataFrame`)**：数据分析的常规路径，对抓取到的 `list of tuples` 进行二次遍历转置，构建 Pandas 数据表；
 3. **原生 Arrow 连续列缓冲接管 (Native Arrow Ingestion)**：底层 C 引擎直接输出连续列内存块（ArrowArray），客户端通过标准 Arrow C Data Interface 或 Buffer 视图直接包装为列式结构（如 Pandas/Polars/NumPy），**0 标量堆对象创建**。
 
+> [!NOTE]
+> **评测严谨性说明**：
+> 客户端接管评测旨在单独隔离并量化“宿主语言解析连续列式 Buffer vs 逐个实例化海量标量堆对象”的纯接入层开销差异。评测中使用预分配连续列式 Buffer 模拟通过标准 Arrow C Data Interface 指针交付给 Python/Pandas/Polars 后的零拷贝封装耗时，属于解耦基准模拟（Decoupled Takeover Simulation）。
+
 ```mermaid
 flowchart TD
     subgraph Traditional_5M ["传统逐行链路 (500万行规模)"]

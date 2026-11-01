@@ -210,6 +210,51 @@ static void test_flags_behavior(sqlite3 *db){
   printf("test_flags_behavior PASSED\n");
 }
 
+static void test_dml_returning_no_double_write(sqlite3 *db){
+  printf("Running test_dml_returning_no_double_write...\n");
+  char *zErrMsg = NULL;
+  int rc = sqlite3_exec(db, 
+    "CREATE TABLE t_returning(id INTEGER PRIMARY KEY, name TEXT);"
+    "DELETE FROM t_returning;", 
+    NULL, NULL, &zErrMsg);
+  TEST_ASSERT(rc == SQLITE_OK, "setup t_returning");
+
+  /* Prepare an INSERT ... RETURNING with an expression (lower(name)) where decltype == NULL */
+  sqlite3_stmt *pStmt = NULL;
+  rc = sqlite3_prepare_v2(db, 
+    "INSERT INTO t_returning(name) VALUES ('ORD-001') RETURNING id, lower(name);", 
+    -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare INSERT RETURNING");
+
+  /* Statement is non-readonly */
+  TEST_ASSERT(sqlite3_stmt_readonly(pStmt) == 0, "statement must not be readonly");
+
+  /* Export via ArrowArrayStream */
+  struct ArrowArrayStream stream;
+  rc = sqlite3_arrow_export(pStmt, 10, 0, &stream);
+  TEST_ASSERT(rc == SQLITE_OK, "arrow_export on DML RETURNING");
+
+  struct ArrowArray batch;
+  rc = stream.get_next(&stream, &batch);
+  TEST_ASSERT(rc == 0, "get_next failed");
+  TEST_ASSERT(batch.length == 1, "must return exactly 1 row");
+
+  sqlite3_arrow_array_release(&batch);
+  sqlite3_arrow_stream_release(&stream);
+  sqlite3_finalize(pStmt);
+
+  /* Verify database state: MUST contain exactly 1 row (NO DOUBLE WRITE!) */
+  sqlite3_stmt *pCount = NULL;
+  rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM t_returning;", -1, &pCount, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare count");
+  TEST_ASSERT(sqlite3_step(pCount) == SQLITE_ROW, "step count");
+  int count = sqlite3_column_int(pCount, 0);
+  TEST_ASSERT(count == 1, "t_returning must contain exactly 1 row (no double-write occurred)");
+  sqlite3_finalize(pCount);
+
+  printf("test_dml_returning_no_double_write PASSED (Verified count == 1)\n");
+}
+
 int main(void){
   printf("Starting SQLite Arrow Export Test Suite...\n");
   sqlite3 *db = NULL;
@@ -219,6 +264,7 @@ int main(void){
   test_schema_inference(db);
   test_batch_and_stream(db);
   test_flags_behavior(db);
+  test_dml_returning_no_double_write(db);
 
   sqlite3_close(db);
   printf("ALL ARROW TESTS PASSED SUCCESSFULLY!\n");

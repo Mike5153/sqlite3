@@ -130,7 +130,7 @@ struct ArrowArrayStream {
 #define SQLITE_ARROW_DEFAULT           0x0000
 #define SQLITE_ARROW_STRICT_TYPES      0x0001 /* Error on type mismatch rather than adapt */
 #define SQLITE_ARROW_STRING_FALLBACK   0x0002 /* Fall back to UTF-8 string on mixed types */
-#define SQLITE_ARROW_FAST_SCAN         0x0004 /* Direct fast path for simple projection */
+#define SQLITE_ARROW_FAST_SCAN         0x0004 /* Reserved for Phase 3: B-Tree direct page scan */
 
 /* Default batch size if 0 or negative specified */
 #define SQLITE_ARROW_DEFAULT_BATCH_SIZE 4096

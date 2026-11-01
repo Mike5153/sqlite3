@@ -127,6 +127,11 @@ static int infer_all_column_types(sqlite3_stmt *pStmt, unsigned int flags, int n
         outTypes[i] = (t == SQLITE_NULL) ? SQLITE_ARROW_TYPE_TEXT : sqlite_type_to_arrow(t);
       }
     }
+  } else if( !sqlite3_stmt_readonly(pStmt) ){
+    /* DML with RETURNING: never speculatively step non-readonly statements to avoid double-write */
+    for(int i = 0; i < nCols; i++){
+      if( outTypes[i] == 0 ) outTypes[i] = SQLITE_ARROW_TYPE_TEXT;
+    }
   } else {
     /* Speculative step to inspect runtime expressions */
     int step_rc = sqlite3_step(pStmt);
@@ -159,6 +164,15 @@ static const char *get_format_for_type(int arrow_type){
     case SQLITE_ARROW_TYPE_TEXT:
     default:                        return "u";
   }
+}
+
+static int arrow_format_to_type(const char *fmt){
+  if( !fmt ) return SQLITE_ARROW_TYPE_TEXT;
+  if( strcmp(fmt, "l") == 0 ) return SQLITE_ARROW_TYPE_INT64;
+  if( strcmp(fmt, "g") == 0 ) return SQLITE_ARROW_TYPE_FLOAT64;
+  if( strcmp(fmt, "b") == 0 ) return SQLITE_ARROW_TYPE_BOOL;
+  if( strcmp(fmt, "z") == 0 ) return SQLITE_ARROW_TYPE_BLOB;
+  return SQLITE_ARROW_TYPE_TEXT;
 }
 
 /*
@@ -664,18 +678,25 @@ SQLITE_API int sqlite3_step_arrow_batch(
   int nCols = sqlite3_column_count(pStmt);
   if( nCols < 0 ) return SQLITE_ERROR;
 
-  if( out_schema ){
-    int rc = sqlite3_arrow_schema_from_stmt(pStmt, flags, out_schema);
-    if( rc != SQLITE_OK ) return rc;
-  }
-
   int *colTypes = (int*)sqlite3_malloc64(sizeof(int) * (nCols > 0 ? nCols : 1));
   if( !colTypes ) return SQLITE_NOMEM;
 
-  int rc = infer_all_column_types(pStmt, flags, nCols, colTypes);
-  if( rc != SQLITE_OK ){
-    sqlite3_free(colTypes);
-    return rc;
+  if( out_schema ){
+    int rc = sqlite3_arrow_schema_from_stmt(pStmt, flags, out_schema);
+    if( rc != SQLITE_OK ){
+      sqlite3_free(colTypes);
+      return rc;
+    }
+    /* Reuse already-inferred column types from out_schema */
+    for(int i = 0; i < nCols; i++){
+      colTypes[i] = arrow_format_to_type(out_schema->children[i]->format);
+    }
+  } else {
+    int rc = infer_all_column_types(pStmt, flags, nCols, colTypes);
+    if( rc != SQLITE_OK ){
+      sqlite3_free(colTypes);
+      return rc;
+    }
   }
 
   int batch_rc = arrow_extract_batch_internal(pStmt, batch_size, flags, colTypes, out_array);
