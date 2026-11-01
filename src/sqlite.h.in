@@ -11065,6 +11065,16 @@ int sqlite3_deserialize(
 #define SQLITE_DESERIALIZE_READONLY    4 /* Database is read-only */
 
 /*
+** CAPI3REF: Native Apache Arrow Batch & Stream Export
+**
+** Interfaces to export query results directly into Apache Arrow format
+** using the standard Arrow C Data Interface and Arrow C Stream Interface.
+*/
+#ifndef SQLITE_OMIT_ARROW
+#include "sqlite_arrow.h"
+#endif
+
+/*
 ** Undo the hack that converts floating point types to integer for
 ** builds on processors without floating point support.
 */

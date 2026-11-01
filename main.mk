@@ -533,7 +533,7 @@ clean: clean-sanity-check
 #
 # Object files for the SQLite library (non-amalgamation).
 #
-LIBOBJS0 = alter.o analyze.o attach.o auth.o \
+LIBOBJS0 = alter.o analyze.o arrow.o attach.o auth.o \
          backup.o bitvec.o btmutex.o btree.o build.o \
          callback.o complete.o ctime.o \
          date.o dbpage.o dbstat.o delete.o \
@@ -577,6 +577,7 @@ $(LIBOBJ): $(MAKE_SANITY_CHECK)
 #
 SRC = \
   $(TOP)/src/alter.c \
+  $(TOP)/src/arrow.c \
   $(TOP)/src/analyze.c \
   $(TOP)/src/attach.c \
   $(TOP)/src/auth.c \

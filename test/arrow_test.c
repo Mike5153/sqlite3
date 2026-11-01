@@ -1,0 +1,178 @@
+/*
+** 2026-11-01
+**
+** Test program for SQLite native Apache Arrow export APIs.
+*/
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+#include "sqlite3.h"
+#include "sqlite_arrow.h"
+
+#define TEST_ASSERT(cond, msg) do { \
+  if (!(cond)) { \
+    fprintf(stderr, "ASSERTION FAILED: %s (at %s:%d)\n", msg, __FILE__, __LINE__); \
+    exit(1); \
+  } \
+} while(0)
+
+static void test_schema_inference(sqlite3 *db){
+  printf("Running test_schema_inference...\n");
+  sqlite3_stmt *pStmt = NULL;
+  int rc = sqlite3_prepare_v2(db, 
+    "SELECT 100 AS id, 'hello' AS msg, 3.14 AS val, x'010203' AS bin, NULL AS empty", 
+    -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare failed");
+
+  struct ArrowSchema schema;
+  rc = sqlite3_arrow_schema_from_stmt(pStmt, 0, &schema);
+  TEST_ASSERT(rc == SQLITE_OK, "schema extraction failed");
+  TEST_ASSERT(strcmp(schema.format, "+s") == 0, "root schema must be +s");
+  TEST_ASSERT(schema.n_children == 5, "root schema must have 5 children");
+
+  /* Column 0: id -> "l" */
+  TEST_ASSERT(strcmp(schema.children[0]->name, "id") == 0, "col 0 name");
+  TEST_ASSERT(strcmp(schema.children[0]->format, "l") == 0, "col 0 format should be 'l'");
+
+  /* Column 1: msg -> "u" */
+  TEST_ASSERT(strcmp(schema.children[1]->name, "msg") == 0, "col 1 name");
+  TEST_ASSERT(strcmp(schema.children[1]->format, "u") == 0, "col 1 format should be 'u'");
+
+  /* Column 2: val -> "g" */
+  TEST_ASSERT(strcmp(schema.children[2]->name, "val") == 0, "col 2 name");
+  TEST_ASSERT(strcmp(schema.children[2]->format, "g") == 0, "col 2 format should be 'g'");
+
+  /* Column 3: bin -> "z" */
+  TEST_ASSERT(strcmp(schema.children[3]->name, "bin") == 0, "col 3 name");
+  TEST_ASSERT(strcmp(schema.children[3]->format, "z") == 0, "col 3 format should be 'z'");
+
+  sqlite3_arrow_schema_release(&schema);
+  sqlite3_finalize(pStmt);
+  printf("test_schema_inference PASSED\n");
+}
+
+static void test_batch_and_stream(sqlite3 *db){
+  printf("Running test_batch_and_stream...\n");
+  char *zErrMsg = NULL;
+  int rc = sqlite3_exec(db, 
+    "CREATE TABLE test_data ("
+    "  id INTEGER PRIMARY KEY,"
+    "  name TEXT,"
+    "  score REAL,"
+    "  notes TEXT"
+    ");", NULL, NULL, &zErrMsg);
+  TEST_ASSERT(rc == SQLITE_OK, zErrMsg ? zErrMsg : "create table failed");
+
+  /* Insert 10 rows: some with NULLs */
+  rc = sqlite3_exec(db,
+    "INSERT INTO test_data VALUES (1, 'Alice', 95.5, 'Top student');"
+    "INSERT INTO test_data VALUES (2, 'Bob', 80.0, NULL);"
+    "INSERT INTO test_data VALUES (3, NULL, 72.5, 'Needs improvement');"
+    "INSERT INTO test_data VALUES (4, 'David', NULL, 'Absent');"
+    "INSERT INTO test_data VALUES (5, 'Eve', 88.0, 'Good');"
+    "INSERT INTO test_data VALUES (6, 'Frank', 60.5, 'Pass');"
+    "INSERT INTO test_data VALUES (7, 'Grace', 99.0, 'Excellence');"
+    "INSERT INTO test_data VALUES (8, 'Heidi', 85.0, 'Active');"
+    "INSERT INTO test_data VALUES (9, 'Ivan', 91.5, 'Great');"
+    "INSERT INTO test_data VALUES (10, 'Judy', 79.0, 'Fair');",
+    NULL, NULL, &zErrMsg);
+  TEST_ASSERT(rc == SQLITE_OK, zErrMsg ? zErrMsg : "insert failed");
+
+  sqlite3_stmt *pStmt = NULL;
+  rc = sqlite3_prepare_v2(db, "SELECT id, name, score, notes FROM test_data ORDER BY id", -1, &pStmt, NULL);
+  TEST_ASSERT(rc == SQLITE_OK, "prepare failed");
+
+  /* Test stream with batch_size = 4 (expect batches of sizes: 4, 4, 2, then end) */
+  struct ArrowArrayStream stream;
+  rc = sqlite3_arrow_export(pStmt, 4, 0, &stream);
+  TEST_ASSERT(rc == SQLITE_OK, "arrow_export failed");
+
+  struct ArrowSchema streamSchema;
+  rc = stream.get_schema(&stream, &streamSchema);
+  TEST_ASSERT(rc == 0, "get_schema failed");
+  TEST_ASSERT(streamSchema.n_children == 4, "4 cols expected");
+  sqlite3_arrow_schema_release(&streamSchema);
+
+  int batch_count = 0;
+  int64_t total_rows = 0;
+
+  while(1){
+    struct ArrowArray batch;
+    rc = stream.get_next(&stream, &batch);
+    TEST_ASSERT(rc == 0, "get_next failed");
+    if( batch.release == NULL || batch.length == 0 ){
+      /* Stream exhausted */
+      break;
+    }
+    batch_count++;
+    total_rows += batch.length;
+
+    if( batch_count == 1 ){
+      TEST_ASSERT(batch.length == 4, "batch 1 length should be 4");
+      /* Check id column (int64) */
+      struct ArrowArray *colId = batch.children[0];
+      const int64_t *idVals = (const int64_t*)colId->buffers[1];
+      TEST_ASSERT(idVals[0] == 1, "row 1 id");
+      TEST_ASSERT(idVals[1] == 2, "row 2 id");
+      TEST_ASSERT(idVals[2] == 3, "row 3 id");
+      TEST_ASSERT(idVals[3] == 4, "row 4 id");
+
+      /* Check name column (text, with NULL at row index 2) */
+      struct ArrowArray *colName = batch.children[1];
+      const uint8_t *nameBitmap = (const uint8_t*)colName->buffers[0];
+      const int32_t *nameOffsets = (const int32_t*)colName->buffers[1];
+      const char *nameData = (const char*)colName->buffers[2];
+
+      /* Row 0: Alice */
+      TEST_ASSERT((nameBitmap[0] & (1 << 0)) != 0, "row 0 name not null");
+      int len0 = nameOffsets[1] - nameOffsets[0];
+      TEST_ASSERT(len0 == 5 && strncmp(nameData + nameOffsets[0], "Alice", 5) == 0, "Alice");
+
+      /* Row 2: NULL */
+      TEST_ASSERT((nameBitmap[0] & (1 << 2)) == 0, "row 2 name is null");
+      TEST_ASSERT(colName->null_count >= 1, "null count at least 1");
+
+      /* Check score column (float64, row 3 is NULL) */
+      struct ArrowArray *colScore = batch.children[2];
+      const uint8_t *scoreBitmap = (const uint8_t*)colScore->buffers[0];
+      const double *scoreVals = (const double*)colScore->buffers[1];
+      TEST_ASSERT((scoreBitmap[0] & (1 << 0)) != 0, "row 0 score valid");
+      TEST_ASSERT(scoreVals[0] == 95.5, "row 0 score val");
+      TEST_ASSERT((scoreBitmap[0] & (1 << 3)) == 0, "row 3 score null");
+    } else if( batch_count == 2 ){
+      TEST_ASSERT(batch.length == 4, "batch 2 length should be 4");
+    } else if( batch_count == 3 ){
+      TEST_ASSERT(batch.length == 2, "batch 3 length should be 2");
+      struct ArrowArray *colId = batch.children[0];
+      const int64_t *idVals = (const int64_t*)colId->buffers[1];
+      TEST_ASSERT(idVals[0] == 9, "row 9 id");
+      TEST_ASSERT(idVals[1] == 10, "row 10 id");
+    }
+
+    /* Release batch */
+    sqlite3_arrow_array_release(&batch);
+  }
+
+  TEST_ASSERT(batch_count == 3, "expected 3 batches");
+  TEST_ASSERT(total_rows == 10, "expected 10 total rows");
+
+  /* Release stream and statement */
+  sqlite3_arrow_stream_release(&stream);
+  sqlite3_finalize(pStmt);
+  printf("test_batch_and_stream PASSED\n");
+}
+
+int main(void){
+  printf("Starting SQLite Arrow Export Test Suite...\n");
+  sqlite3 *db = NULL;
+  int rc = sqlite3_open(":memory:", &db);
+  TEST_ASSERT(rc == SQLITE_OK, "failed to open in-memory db");
+
+  test_schema_inference(db);
+  test_batch_and_stream(db);
+
+  sqlite3_close(db);
+  printf("ALL ARROW TESTS PASSED SUCCESSFULLY!\n");
+  return 0;
+}

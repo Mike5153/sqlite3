@@ -1341,7 +1341,7 @@ LTLIBS = $(LTLIBS) $(LIBICU)
 # <<mark>>
 # Object files for the SQLite library (non-amalgamation).
 #
-LIBOBJS0 = vdbe.lo parse.lo alter.lo analyze.lo attach.lo auth.lo \
+LIBOBJS0 = vdbe.lo parse.lo alter.lo analyze.lo arrow.lo attach.lo auth.lo \
          backup.lo bitvec.lo btmutex.lo btree.lo build.lo \
          callback.lo complete.lo ctime.lo \
          date.lo dbpage.lo dbstat.lo delete.lo \
