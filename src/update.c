@@ -478,8 +478,8 @@ void sqlite3Update(
           int nTbl = (int)(zDot - zColName);
           const char *zAlias = pTabList->a[0].zAlias;
           const char *zTabName = pTabList->a[0].zName;
-          if( (zAlias && sqlite3StrNICmp(zColName, zAlias, nTbl)==0 && zAlias[nTbl]==0)
-           || (zTabName && sqlite3StrNICmp(zColName, zTabName, nTbl)==0 && zTabName[nTbl]==0)
+          if( sqlite3MatchTableName(zAlias, zColName, nTbl)
+           || sqlite3MatchTableName(zTabName, zColName, nTbl)
           ){
             char *zNewName = sqlite3DbStrDup(db, zDot + 1);
             if( IN_RENAME_OBJECT ){

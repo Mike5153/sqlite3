@@ -29,17 +29,11 @@
 **
 */
 Table *sqlite3SrcListLookup(Parse *pParse, SrcList *pSrc){
-  int iTarget = 0;
-  int i;
+  int iTarget;
   SrcItem *pItem;
   Table *pTab;
   assert( pSrc && pSrc->nSrc>=1 );
-  for(i=0; i<pSrc->nSrc; i++){
-    if( pSrc->a[i].fg.isTarget ){
-      iTarget = i;
-      break;
-    }
-  }
+  iTarget = sqlite3SrcListGetTarget(pSrc);
   pItem = &pSrc->a[iTarget];
   pTab = sqlite3LocateTableItem(pParse, 0, pItem);
   if( pItem->pSTab ) sqlite3DeleteTable(pParse->db, pItem->pSTab);
@@ -290,6 +284,10 @@ Expr *sqlite3LimitWhere(
 /*
 ** Generate an expression to read column iCol of table iTarget
 ** in a multi-table DELETE statement.
+**
+** Note: iTarget is the index into pTabList where this function is called.
+** The TK_ROW expression's iTable field is set to iTarget and will be
+** resolved correctly during name resolution when the SrcList context matches.
 */
 static Expr *deleteExprRowColumn(Parse *pParse, int iTarget, int iCol){
   Expr *pRet = sqlite3PExpr(pParse, TK_ROW, 0, 0);
@@ -303,6 +301,14 @@ static Expr *deleteExprRowColumn(Parse *pParse, int iTarget, int iCol){
 /*
 ** Generate byte-code to populate an ephemeral table with rowids (or PKs)
 ** of rows to delete for a multi-table DELETE statement.
+**
+** This implements the first phase of the two-phase delete strategy:
+**   Phase 1: Scan the JOIN and collect target row identifiers (with automatic
+**            deduplication for 1:N joins)
+**   Phase 2: Iterate collected identifiers and perform physical deletion
+**
+** This approach prevents the Halloween Problem where a deletion might
+** interfere with the ongoing JOIN scan.
 */
 static void deleteFromSelect(
   Parse *pParse,
@@ -344,6 +350,7 @@ static void deleteFromSelect(
       Expr *pNew = deleteExprRowColumn(pParse, iTarget, pPk->aiColumn[i]);
       pList = sqlite3ExprListAppend(pParse, pList, pNew);
     }
+    /* Append a dummy "0" expression to match the SRT_Upfrom format expectation */
     pList = sqlite3ExprListAppend(pParse, pList, sqlite3Expr(db, TK_INTEGER, "0"));
   }else if( IsView(pTab) ){
     for(i=0; i<pTab->nCol; i++){
@@ -354,6 +361,7 @@ static void deleteFromSelect(
     Expr *pRow = sqlite3PExpr(pParse, TK_ROW, 0, 0);
     if( pRow ) pRow->iTable = iTarget;
     pList = sqlite3ExprListAppend(pParse, 0, pRow);
+    /* Append a dummy "0" expression to match the SRT_Upfrom format expectation */
     pList = sqlite3ExprListAppend(pParse, pList, sqlite3Expr(db, TK_INTEGER, "0"));
   }
 #ifdef SQLITE_ENABLE_UPDATE_DELETE_LIMIT
@@ -495,13 +503,7 @@ void sqlite3DeleteFrom(
   assert( pTabList->nSrc>=1 );
   if( pTabList->nSrc>1 ) bComplex = 1;
   {
-    int iTarget = 0;
-    for(i=0; i<pTabList->nSrc; i++){
-      if( pTabList->a[i].fg.isTarget ){
-        iTarget = i;
-        break;
-      }
-    }
+    int iTarget = sqlite3SrcListGetTarget(pTabList);
     iTabCur = pTabList->a[iTarget].iCursor = pParse->nTab++;
   }
   for(nIdx=0, pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext, nIdx++){
@@ -539,13 +541,11 @@ void sqlite3DeleteFrom(
 
   /* Resolve the column names in the WHERE clause.
   */
-  if( pTabList->nSrc==1 ){
-    memset(&sNC, 0, sizeof(sNC));
-    sNC.pParse = pParse;
-    sNC.pSrcList = pTabList;
-    if( sqlite3ResolveExprNames(&sNC, pWhere) ){
-      goto delete_from_cleanup;
-    }
+  memset(&sNC, 0, sizeof(sNC));
+  sNC.pParse = pParse;
+  sNC.pSrcList = pTabList;
+  if( sqlite3ResolveExprNames(&sNC, pWhere) ){
+    goto delete_from_cleanup;
   }
 
   /* Initialize the counter of the number of rows deleted, if
@@ -596,18 +596,29 @@ void sqlite3DeleteFrom(
     }
   }else
 #endif /* SQLITE_OMIT_TRUNCATE_OPTIMIZATION */
+  /*
+  ** Multi-table DELETE execution path
+  **
+  ** When pTabList->nSrc>1, we have a multi-table DELETE with JOIN or USING.
+  ** This forces a two-phase approach:
+  **   1. Collect all matching rowids/PKs into an ephemeral table (with deduplication)
+  **   2. Iterate the ephemeral table and delete each row
+  **
+  ** Performance characteristics:
+  **   - OnePass optimization is disabled (bComplex=1)
+  **   - Memory usage: O(matching_rows) for the ephemeral table
+  **   - For 1:N joins: automatic deduplication via RowSet or ephemeral table
+  **   - Triggers and foreign key constraints are fully honored
+  **
+  ** This is slower than single-table DELETE but ensures correctness when
+  ** the delete operation depends on data from multiple tables.
+  */
   if( pTabList->nSrc>1 ){
     int iEphCur = pParse->nTab++;
     int addrTop;
     int labelBreak = sqlite3VdbeMakeLabel(pParse);
     int labelContinue = sqlite3VdbeMakeLabel(pParse);
-    int iTarget = 0;
-    for(i=0; i<pTabList->nSrc; i++){
-      if( pTabList->a[i].fg.isTarget ){
-        iTarget = i;
-        break;
-      }
-    }
+    int iTarget = sqlite3SrcListGetTarget(pTabList);
 
     pPk = (HasRowid(pTab) && !isView) ? 0 : sqlite3PrimaryKeyIndex(pTab);
     nPk = pPk ? pPk->nKeyCol : 1;

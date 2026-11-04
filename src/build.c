@@ -5177,9 +5177,50 @@ void sqlite3SrcListSetTarget(Parse *pParse, SrcList *pList, const Token *pTarget
         return;
       }
     }
-    sqlite3ErrorMsg(pParse, "no such table or alias in DELETE: %s", zTarget);
+    /* Build a helpful error message listing available tables/aliases */
+    {
+      StrAccum available;
+      sqlite3StrAccumInit(&available, pParse->db, 0, 0, 200);
+      for(i=0; i<pList->nSrc; i++){
+        if( i>0 ) sqlite3_str_append(&available, ", ", 2);
+        if( pList->a[i].zAlias ){
+          sqlite3_str_appendall(&available, pList->a[i].zAlias);
+        }else if( pList->a[i].zName ){
+          sqlite3_str_appendall(&available, pList->a[i].zName);
+        }
+      }
+      sqlite3ErrorMsg(pParse,
+        "no such table or alias in DELETE: %s (available: %s)",
+        zTarget, sqlite3StrAccumFinish(&available));
+    }
     sqlite3DbFree(pParse->db, zTarget);
   }
+}
+
+/*
+** Return the index of the target table in a multi-table operation.
+** Returns 0 if no table is explicitly marked as target (default to first).
+*/
+int sqlite3SrcListGetTarget(SrcList *pList){
+  int i;
+  if( pList ){
+    for(i=0; i<pList->nSrc; i++){
+      if( pList->a[i].fg.isTarget ){
+        return i;
+      }
+    }
+  }
+  return 0;
+}
+
+/*
+** Check if a table name or alias matches the given name (case-insensitive).
+** Returns 1 if match, 0 otherwise.
+*/
+int sqlite3MatchTableName(const char *zTableOrAlias, const char *zName, int nName){
+  return (zTableOrAlias &&
+          sqlite3StrNICmp(zName, zTableOrAlias, nName)==0 &&
+          zTableOrAlias[nName]==0);
 }
 
 /*
