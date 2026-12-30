@@ -29,9 +29,12 @@
 **
 */
 Table *sqlite3SrcListLookup(Parse *pParse, SrcList *pSrc){
-  SrcItem *pItem = pSrc->a;
+  int iTarget;
+  SrcItem *pItem;
   Table *pTab;
-  assert( pItem && pSrc->nSrc>=1 );
+  assert( pSrc && pSrc->nSrc>=1 );
+  iTarget = sqlite3SrcListGetTarget(pSrc);
+  pItem = &pSrc->a[iTarget];
   pTab = sqlite3LocateTableItem(pParse, 0, pItem);
   if( pItem->pSTab ) sqlite3DeleteTable(pParse->db, pItem->pSTab);
   pItem->pSTab = pTab;
@@ -279,6 +282,103 @@ Expr *sqlite3LimitWhere(
        /*      && !defined(SQLITE_OMIT_SUBQUERY) */
 
 /*
+** Generate an expression to read column iCol of table iTarget
+** in a multi-table DELETE statement.
+**
+** Note: iTarget is the index into pTabList where this function is called.
+** The TK_ROW expression's iTable field is set to iTarget and will be
+** resolved correctly during name resolution when the SrcList context matches.
+*/
+static Expr *deleteExprRowColumn(Parse *pParse, int iTarget, int iCol){
+  Expr *pRet = sqlite3PExpr(pParse, TK_ROW, 0, 0);
+  if( pRet ){
+    pRet->iTable = iTarget;
+    pRet->iColumn = iCol+1;
+  }
+  return pRet;
+}
+
+/*
+** Generate byte-code to populate an ephemeral table with rowids (or PKs)
+** of rows to delete for a multi-table DELETE statement.
+**
+** This implements the first phase of the two-phase delete strategy:
+**   Phase 1: Scan the JOIN and collect target row identifiers (with automatic
+**            deduplication for 1:N joins)
+**   Phase 2: Iterate collected identifiers and perform physical deletion
+**
+** This approach prevents the Halloween Problem where a deletion might
+** interfere with the ongoing JOIN scan.
+*/
+static void deleteFromSelect(
+  Parse *pParse,
+  int iEph,
+  Index *pPk,
+  SrcList *pTabList,
+  int iTarget,
+  Expr *pWhere,
+  ExprList *pOrderBy,
+  Expr *pLimit
+){
+  sqlite3 *db = pParse->db;
+  SrcList *pSrc;
+  Select *pSelect;
+  ExprList *pList = 0;
+  Expr *pWhere2;
+  ExprList *pOrderBy2 = 0;
+  Expr *pLimit2 = 0;
+  SelectDest dest;
+  int i;
+  Table *pTab;
+
+  pSrc = sqlite3SrcListDup(db, pTabList, 0);
+  pWhere2 = sqlite3ExprDup(db, pWhere, 0);
+
+  assert( pTabList->nSrc>1 );
+  assert( iTarget>=0 && iTarget<pTabList->nSrc );
+  if( pSrc ){
+    assert( pSrc->a[iTarget].fg.notCte );
+    pSrc->a[iTarget].iCursor = -1;
+    if( pSrc->a[iTarget].pSTab ){
+      pSrc->a[iTarget].pSTab->nTabRef--;
+      pSrc->a[iTarget].pSTab = 0;
+    }
+  }
+  pTab = pTabList->a[iTarget].pSTab;
+  if( pPk ){
+    for(i=0; i<pPk->nKeyCol; i++){
+      Expr *pNew = deleteExprRowColumn(pParse, iTarget, pPk->aiColumn[i]);
+      pList = sqlite3ExprListAppend(pParse, pList, pNew);
+    }
+    /* Append a dummy "0" expression to match the SRT_Upfrom format expectation */
+    pList = sqlite3ExprListAppend(pParse, pList, sqlite3Expr(db, TK_INTEGER, "0"));
+  }else if( IsView(pTab) ){
+    for(i=0; i<pTab->nCol; i++){
+      Expr *pNew = deleteExprRowColumn(pParse, iTarget, i);
+      pList = sqlite3ExprListAppend(pParse, pList, pNew);
+    }
+  }else{
+    Expr *pRow = sqlite3PExpr(pParse, TK_ROW, 0, 0);
+    if( pRow ) pRow->iTable = iTarget;
+    pList = sqlite3ExprListAppend(pParse, 0, pRow);
+    /* Append a dummy "0" expression to match the SRT_Upfrom format expectation */
+    pList = sqlite3ExprListAppend(pParse, pList, sqlite3Expr(db, TK_INTEGER, "0"));
+  }
+#ifdef SQLITE_ENABLE_UPDATE_DELETE_LIMIT
+  pOrderBy2 = sqlite3ExprListDup(db, pOrderBy, 0);
+  pLimit2 = sqlite3ExprDup(db, pLimit, 0);
+#endif
+  pSelect = sqlite3SelectNew(pParse, pList,
+      pSrc, pWhere2, 0, 0, pOrderBy2,
+      SF_UFSrcCheck|SF_IncludeHidden|SF_UpdateFrom, pLimit2
+  );
+  sqlite3SelectDestInit(&dest, IsView(pTab) ? SRT_Table : SRT_Upfrom, iEph);
+  dest.iSDParm2 = (pPk ? pPk->nKeyCol : (IsView(pTab) ? 0 : -1));
+  sqlite3Select(pParse, pSelect, &dest);
+  sqlite3SelectDelete(db, pSelect);
+}
+
+/*
 ** Generate code for a DELETE FROM statement.
 **
 **     DELETE FROM table_wxyz WHERE a<5 AND b NOT NULL;
@@ -335,7 +435,7 @@ void sqlite3DeleteFrom(
     goto delete_from_cleanup;
   }
   assert( db->mallocFailed==0 );
-  assert( pTabList->nSrc==1 );
+  assert( pTabList->nSrc>=1 );
 
   /* Locate the table which we want to delete.  This table has to be
   ** put in an SrcList structure because some of the subroutines we
@@ -400,8 +500,12 @@ void sqlite3DeleteFrom(
 
   /* Assign cursor numbers to the table and all its indices.
   */
-  assert( pTabList->nSrc==1 );
-  iTabCur = pTabList->a[0].iCursor = pParse->nTab++;
+  assert( pTabList->nSrc>=1 );
+  if( pTabList->nSrc>1 ) bComplex = 1;
+  {
+    int iTarget = sqlite3SrcListGetTarget(pTabList);
+    iTabCur = pTabList->a[iTarget].iCursor = pParse->nTab++;
+  }
   for(nIdx=0, pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext, nIdx++){
     pParse->nTab++;
   }
@@ -425,7 +529,7 @@ void sqlite3DeleteFrom(
   ** an ephemeral table.
   */
 #if !defined(SQLITE_OMIT_VIEW) && !defined(SQLITE_OMIT_TRIGGER)
-  if( isView ){
+  if( isView && pTabList->nSrc==1 ){
     sqlite3MaterializeView(pParse, pTab,
         pWhere, pOrderBy, pLimit, iTabCur
     );
@@ -492,6 +596,107 @@ void sqlite3DeleteFrom(
     }
   }else
 #endif /* SQLITE_OMIT_TRUNCATE_OPTIMIZATION */
+  /*
+  ** Multi-table DELETE execution path
+  **
+  ** When pTabList->nSrc>1, we have a multi-table DELETE with JOIN or USING.
+  ** This forces a two-phase approach:
+  **   1. Collect all matching rowids/PKs into an ephemeral table (with deduplication)
+  **   2. Iterate the ephemeral table and delete each row
+  **
+  ** Performance characteristics:
+  **   - OnePass optimization is disabled (bComplex=1)
+  **   - Memory usage: O(matching_rows) for the ephemeral table
+  **   - For 1:N joins: automatic deduplication via RowSet or ephemeral table
+  **   - Triggers and foreign key constraints are fully honored
+  **
+  ** This is slower than single-table DELETE but ensures correctness when
+  ** the delete operation depends on data from multiple tables.
+  */
+  if( pTabList->nSrc>1 ){
+    int iEphCur = pParse->nTab++;
+    int addrTop;
+    int labelBreak = sqlite3VdbeMakeLabel(pParse);
+    int labelContinue = sqlite3VdbeMakeLabel(pParse);
+    int iTarget = sqlite3SrcListGetTarget(pTabList);
+
+    pPk = (HasRowid(pTab) && !isView) ? 0 : sqlite3PrimaryKeyIndex(pTab);
+    nPk = pPk ? pPk->nKeyCol : 1;
+    if( pPk ){
+      iPk = pParse->nMem + 1;
+      pParse->nMem += nPk;
+      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iEphCur, nPk);
+      sqlite3VdbeSetP4KeyInfo(pParse, pPk);
+    }else if( isView ){
+      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iEphCur, pTab->nCol);
+    }else{
+      iKey = ++pParse->nMem;
+      sqlite3VdbeAddOp2(v, OP_OpenEphemeral, iEphCur, 0);
+    }
+
+    deleteFromSelect(pParse, iEphCur, pPk, pTabList, iTarget, pWhere, pOrderBy, pLimit);
+    if( pParse->nErr ) goto delete_from_cleanup;
+
+    sqlite3MultiWrite(pParse);
+    aToOpen = sqlite3DbMallocRawNN(db, nIdx+2);
+    if( aToOpen==0 ) goto delete_from_cleanup;
+    memset(aToOpen, 1, nIdx+1);
+    aToOpen[nIdx+1] = 0;
+    if( !isView ){
+      sqlite3OpenTableAndIndices(pParse, pTab, OP_OpenWrite, OPFLAG_FORDELETE,
+                                 iTabCur, aToOpen, &iDataCur, &iIdxCur);
+    }else{
+      iDataCur = iEphCur;
+    }
+
+    sqlite3VdbeAddOp2(v, OP_Rewind, iEphCur, labelBreak);
+    addrTop = sqlite3VdbeCurrentAddr(v);
+
+    if( !isView ){
+      if( pPk ){
+        for(i=0; i<nPk; i++){
+          sqlite3VdbeAddOp3(v, OP_Column, iEphCur, i, iPk+i);
+        }
+        sqlite3VdbeAddOp4Int(v, OP_NotFound, iDataCur, labelContinue, iPk, nPk);
+        nKey = 0;
+        iKey = ++pParse->nMem;
+        sqlite3VdbeAddOp4(v, OP_MakeRecord, iPk, nPk, iKey,
+                          sqlite3IndexAffinityStr(db, pPk), nPk);
+      }else{
+        sqlite3VdbeAddOp2(v, OP_Rowid, iEphCur, iKey);
+        sqlite3VdbeAddOp3(v, OP_NotExists, iDataCur, labelContinue, iKey);
+        nKey = 1;
+      }
+    }else{
+      iKey = ++pParse->nMem;
+      sqlite3VdbeAddOp2(v, OP_Rowid, iEphCur, iKey);
+      nKey = 1;
+    }
+
+    if( memCnt ){
+      sqlite3VdbeAddOp2(v, OP_AddImm, memCnt, 1);
+    }
+
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    if( IsVirtual(pTab) ){
+      const char *pVTab = (const char *)sqlite3GetVTable(db, pTab);
+      sqlite3VtabMakeWritable(pParse, pTab);
+      sqlite3MayAbort(pParse);
+      sqlite3VdbeAddOp4(v, OP_VUpdate, 0, 1, iKey, pVTab, P4_VTAB);
+      sqlite3VdbeChangeP5(v, OE_Abort);
+    }else
+#endif
+    {
+      int count = (pParse->nested==0);
+      sqlite3GenerateRowDelete(pParse, pTab, pTrigger, iDataCur, iIdxCur,
+          iKey, nKey, count, OE_Default, ONEPASS_OFF, -1);
+    }
+
+    sqlite3VdbeResolveLabel(v, labelContinue);
+    sqlite3VdbeAddOp2(v, OP_Next, iEphCur, addrTop);
+    sqlite3VdbeResolveLabel(v, labelBreak);
+    sqlite3VdbeAddOp1(v, OP_Close, iEphCur);
+  }else
   {
     u16 wcf = WHERE_ONEPASS_DESIRED|WHERE_DUPLICATES_OK;
     if( sNC.ncFlags & NC_Subquery ) bComplex = 1;
